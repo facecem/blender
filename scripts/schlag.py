@@ -3,9 +3,9 @@
 Aufruf:  python3 scripts/schlag.py
 Ergebnis: renders/schlag.mp4 und renders/schlag.gif
 
-Wie bei Hand-Animation besteht die Bewegung nur aus Zeichnungen (Hauptposen),
-die jeweils eine feste Anzahl Bilder stehen bleiben (meist "auf Zweien").
-Es gibt keine vom Computer weich gerechneten Zwischenbilder. Dazu:
+Hauptposen liegen auf einer Zeitleiste; jedes Bild wird neu gezeichnet ("auf
+Einsen"), mit kräftigen Beschleunigungs-/Bremskurven, Bögen und nachziehenden
+Armen. Der Schlag selbst bleibt kurz: ein Smear-Bild, dann der Treffer. Dazu:
   * gebogene, spitz zulaufende Glieder statt gerader Stäbe
   * Smear-Bild direkt vor dem Treffer (Pinselstriche + Geisterarme)
   * Hit-Stop + Kamera-Shake + Zoom-Punch
@@ -172,8 +172,10 @@ def P(hip, torso, head, hand_l, hand_r, foot_l, foot_r, arch=0.0):
 
 def spun(hip, spin, head, hands, feet, arch=0.0):
     """Pose aus einer aufrechten Grundhaltung, die als Ganzes gedreht wird."""
-    return P(hip, spin, head, rot_cw(hands[0], spin), rot_cw(hands[1], spin),
+    pose = P(hip, spin, head, rot_cw(hands[0], spin), rot_cw(hands[1], spin),
              (R,) + rot_cw(feet[0], spin), (R,) + rot_cw(feet[1], spin), arch)
+    pose["base"] = (hands, feet)  # für saubere Drehung zwischen zwei Posen
+    return pose
 
 
 def foot_rel(pose, i, facing):
@@ -183,15 +185,20 @@ def foot_rel(pose, i, facing):
     return ((x - pose["hip"][0]) * facing, y - pose["hip"][1])
 
 
-def blend(p0, p1, u, facing):
-    """Zwischenpose (nur für Smear-Geister und Bewegungsschleier)."""
+def blend(p0, p1, u, facing, hip=None):
+    """Zwischenpose. Gedrehte Posen werden über den Drehwinkel interpoliert."""
+    if "base" in p0 and "base" in p1:
+        (h0, f0), (h1, f1) = p0["base"], p1["base"]
+        return spun(hip or lerp2(p0["hip"], p1["hip"], u), lerp(p0["torso"], p1["torso"], u),
+                    lerp(p0["head"], p1["head"], u), [lerp2(h0[i], h1[i], u) for i in range(2)],
+                    [lerp2(f0[i], f1[i], u) for i in range(2)], lerp(p0["arch"], p1["arch"], u))
     feet = []
     for i in range(2):
         if p0["feet"][i][0] == W and p1["feet"][i][0] == W:
             feet.append((W,) + lerp2(p0["feet"][i][1:], p1["feet"][i][1:], u))
         else:
             feet.append((R,) + lerp2(foot_rel(p0, i, facing), foot_rel(p1, i, facing), u))
-    return dict(hip=lerp2(p0["hip"], p1["hip"], u), torso=lerp(p0["torso"], p1["torso"], u),
+    return dict(hip=hip or lerp2(p0["hip"], p1["hip"], u), torso=lerp(p0["torso"], p1["torso"], u),
                 head=lerp(p0["head"], p1["head"], u), arch=lerp(p0["arch"], p1["arch"], u),
                 hands=[lerp2(p0["hands"][i], p1["hands"][i], u) for i in range(2)], feet=feet)
 
@@ -318,39 +325,92 @@ def chin(pose):
 
 IMPACT_C = chin(E_PUNCH2)
 
-# --- Zeichnungen (Hauptposen) und wie lange jede steht ------------------------
-# tag: "smearE"/"smearH" = Smear-Bild, "hit" = Treffer mit Hit-Stop
-# ev:  Ereignisse beim ersten Bild der Zeichnung
+# --- Timing: Hauptposen auf einer Zeitleiste, jedes Bild neu ("auf Einsen") -----
+# Zwischen den Hauptposen wird mit Beschleunigungs-/Bremskurven gerechnet.
+# Hände und Kopf ziehen bei längeren Bewegungen leicht nach (Overlap).
+# Flugbahnen laufen über einen Spline durch die Hauptposen (Bogen statt Ecken).
 
-def D(hero, enemy, hold, tag="", ev=()):
-    return dict(hero=hero, enemy=enemy, hold=hold, tag=tag, ev=list(ev))
+EASES = {
+    "lin": lambda u: u,
+    "io": lambda u: u * u * (3 - 2 * u),
+    "in": lambda u: u * u * u,
+    "out": lambda u: 1 - (1 - u) ** 3,
+}
 
 
-DRAWINGS = [
-    D(H_GUARD, E_GUARD, 4),
-    D(H_GUARD2, E_GUARD2, 4),
-    D(H_GUARD, E_GUARD, 4),
-    D(H_GUARD2, E_WIND, 4),                                       # Gegner holt aus
-    D(blend(H_GUARD2, H_DUCK, 0.5, 1), blend(E_WIND, E_PUNCH, 0.6, -1), 1, "smearE"),
-    D(H_DUCK, E_PUNCH, 2, ev=[("whoosh",), ("dust", -0.1, 0.7, -1), ("dust", -0.6, 0.6, -1)]),
-    D(H_DUCK2, E_PUNCH2, 3),                                      # Gegner ins Leere
-    D(blend(H_DUCK2, H_UPPER, 0.6, 1), E_PUNCH2, 1, "smearH", ev=[("dust", -0.15, 0.9, 1)]),
-    D(H_UPPER, E_PUNCH2, 3, "hit"),                               # Treffer + Hit-Stop
-    D(H_FOLLOW, E_FLY[0], 2, ev=[("sparks",)]),
-    D(H_FOLLOW, E_FLY[1], 2),
-    D(H_FOLLOW, E_FLY[2], 2),
-    D(H_FOLLOW, E_FLY[3], 2),
-    D(H_FOLLOW2, E_FLY[4], 2),
-    D(H_FOLLOW2, E_FLY[5], 2),
-    D(H_FOLLOW2, E_FLY[6], 2),
-    D(H_SETTLE, E_FLY[7], 2),
-    D(H_SETTLE, E_LAND, 2, ev=[("dust", 2.4, 1.5, 1), ("shake", 0.06)]),
-    D(H_SETTLE, E_BOUNCE, 2),
-    D(H_COOL, E_LAND2, 2, ev=[("dust", 2.9, 1.0, 1), ("shake", 0.03)]),
-    D(H_COOL, E_LIE, 4, ev=[("dust", 3.1, 0.6, 1)]),
-    D(H_COOL, E_LIE, 20),
-]
+def catmull(p0, p1, p2, p3, u):
+    return tuple(0.5 * (2 * b + (-a + c) * u + (2 * a - 5 * b + 4 * c - d) * u * u
+                        + (-a + 3 * b - 3 * c + d) * u ** 3)
+                 for a, b, c, d in zip(p0, p1, p2, p3))
 
+
+class Track:
+    def __init__(self, facing, keys):
+        self.facing = facing
+        self.keys = keys  # (t, pose, ease, arc)
+
+    def __call__(self, t):
+        ks = self.keys
+        if t <= ks[0][0]:
+            return ks[0][1]
+        for i in range(len(ks) - 1):
+            t0, p0, _, arc0 = ks[i]
+            t1, p1, ease, arc1 = ks[i + 1]
+            if t0 <= t <= t1:
+                ur = (t - t0) / (t1 - t0)
+                u = EASES[ease](ur)
+                hip = None
+                if arc0 and arc1:
+                    hp = ks[i - 1][1]["hip"] if i > 0 else p0["hip"]
+                    hn = ks[i + 2][1]["hip"] if i + 2 < len(ks) else p1["hip"]
+                    hip = catmull(hp, p0["hip"], p1["hip"], hn, u)
+                pose = blend(p0, p1, u, self.facing, hip)
+                if t1 - t0 >= 4 and "base" not in pose:
+                    ul = EASES[ease](max(0.0, (ur - 0.22) / 0.78))
+                    lag = blend(p0, p1, ul, self.facing)
+                    pose["hands"], pose["head"] = lag["hands"], lag["head"]
+                return pose
+        return ks[-1][1]
+
+
+def K(t, pose, ease="io", arc=False):
+    return (t, pose, ease, arc)
+
+
+HERO = Track(1, [
+    K(0, H_GUARD), K(8, H_GUARD2), K(16, H_GUARD), K(22, H_GUARD2),
+    K(25, H_DUCK, "out"),            # taucht ab
+    K(30, H_DUCK2),                  # lädt den Konter
+    K(32, H_UPPER, "lin"),           # Uppercut: 1 Smear-Bild, dann Treffer
+    K(35, H_FOLLOW, "out"), K(44, H_FOLLOW), K(52, H_FOLLOW2),
+    K(56, dict(H_FOLLOW2, hands=[(-0.08, -0.38), (0.40, 0.05)])),  # Arm vorne runter
+    K(62, H_SETTLE), K(72, H_COOL), K(96, H_COOL),
+])
+
+ENEMY = Track(-1, [
+    K(0, E_GUARD), K(8, E_GUARD2), K(16, E_GUARD),
+    K(21, E_WIND), K(22, E_WIND),    # ausholen, kurz halten
+    K(24, E_PUNCH, "lin"),           # Schlag: 1 Smear-Bild
+    K(27, E_PUNCH2, "out"), K(32, E_PUNCH2),
+] + [K(33 + 2 * i, pose, "out" if i == 0 else "lin", True) for i, pose in enumerate(E_FLY)] + [
+    K(49, E_LAND, "in", True),
+    K(53, E_BOUNCE, "out"), K(57, E_LAND2, "in"), K(62, E_LIE, "out"), K(96, E_LIE),
+])
+
+T_END = 96
+HIT_T, HIT_FRAMES = 32, 3
+SMEAR = {23: ("E", 21), 31: ("H", 30)}  # Bild -> (Figur, Start der Bewegung)
+EVENTS = {
+    24: [("dust", -0.1, 0.7, -1)],
+    25: [("dust", -0.6, 0.6, -1)],
+    31: [("dust", -0.15, 0.9, 1)],
+    33: [("sparks",)],
+    49: [("dust", 2.4, 1.5, 1), ("shake", 0.06)],
+    57: [("dust", 2.9, 1.0, 1), ("shake", 0.03)],
+    62: [("dust", 3.1, 0.6, 1)],
+}
+WHOOSH = (24, 26)
+FLY_T = (33, 50)
 
 # --- Hintergrund & Effekte ---------------------------------------------------
 
@@ -555,111 +615,110 @@ os.makedirs(FRAMES_DIR)
 
 parts = Particles()
 cam_x, cam_w = None, None
-prev = DRAWINGS[0]
-f = 0
-for di, dr in enumerate(DRAWINGS):
-    hero = skeleton(dr["hero"], 1)
-    enemy_pose = dr["enemy"]
-    for k in range(dr["hold"]):
-        rng = random.Random(1000 + f)
-        cv = Canvas()
-        hit = dr["tag"] == "hit"
-        if k == 0:
-            for ev in dr["ev"]:
-                if ev[0] == "dust":
-                    parts.dust(ev[1], rng, ev[2], ev[3])
-                elif ev[0] == "sparks":
-                    parts.sparks(IMPACT_C, rng)
-        if not hit and f % 2 == 0:
-            parts.step()
+FRAMES = []  # (Animationszeit, Hit-Stop-Index oder None)
+for t in range(T_END + 1):
+    FRAMES += [(t, k) for k in range(HIT_FRAMES)] if t == HIT_T else [(t, None)]
 
-        ep = enemy_pose
-        if hit:  # Gegner zittert beim Treffer
-            j = (rng.uniform(-1, 1) * 0.02, rng.uniform(-1, 1) * 0.012)
-            ep = dict(ep, hip=add(ep["hip"], j), feet=[(R,) + foot_rel(ep, i, -1) for i in range(2)])
-        enemy = skeleton(ep, -1)
+for f, (t, hk) in enumerate(FRAMES):
+    rng = random.Random(1000 + f)
+    cv = Canvas()
+    hit = hk is not None
+    hero = skeleton(HERO(t), 1)
+    if not hit or hk == 0:
+        for ev in EVENTS.get(t, []):
+            if ev[0] == "dust":
+                parts.dust(ev[1], rng, ev[2], ev[3])
+            elif ev[0] == "sparks":
+                parts.sparks(IMPACT_C, rng)
+    if not hit:
+        parts.step()
 
-        draw_background(cv)
-        draw_shadow(cv, hero)
-        draw_shadow(cv, enemy)
+    ep = ENEMY(t)
+    if hit:  # Gegner zittert beim Treffer
+        j = (rng.uniform(-1, 1) * 0.02, rng.uniform(-1, 1) * 0.012)
+        ep = dict(ep, hip=add(ep["hip"], j), feet=[(R,) + foot_rel(ep, i, -1) for i in range(2)])
+    enemy = skeleton(ep, -1)
 
-        # Bewegungsschleier hinter dem fliegenden Gegner
-        if dr["enemy"] in E_FLY or dr["enemy"] is E_LAND:
-            for u, a in ((0.35, 0.22), (0.7, 0.38)):
-                g = skeleton(blend(prev["enemy"], dr["enemy"], u, -1), -1)
-                draw_char(cv, g, ENEMY_COL, 1.6 + 0.1 * (1 - u), alpha=a)
+    draw_background(cv)
+    draw_shadow(cv, hero)
+    draw_shadow(cv, enemy)
 
-        # Smear: Geisterarme + krakelige Pinselstriche entlang des Schlagwegs
-        if dr["tag"] in ("smearE", "smearH"):
-            if dr["tag"] == "smearH":
-                p0, p1, nxt, fc, col, dep = prev["hero"], dr["hero"], H_UPPER, 1, HERO_COL, 1.03
-            else:
-                p0, p1, nxt, fc, col, dep = prev["enemy"], dr["enemy"], E_PUNCH, -1, ENEMY_COL, 1.53
-            for u, a in ((0.3, 0.35), (0.6, 0.55)):
-                g = skeleton(blend(p0, p1, u, fc), fc)
-                draw_char(cv, g, col, dep + 0.01 * u, alpha=a, only_arm=1)
-            start = skeleton(p0, fc)["arms"][1][2]
-            end = skeleton(blend(p1, nxt, 0.4, fc), fc)["arms"][1][2]
-            for s in range(7):
-                o = (rng.uniform(-0.05, 0.05), rng.uniform(-0.12, 0.12))
-                scribble(cv, add(start, o), add(end, mul(o, 0.3)), rng, col, dep - 0.02,
-                         rng.uniform(0.012, 0.03))
+    # Bewegungsschleier hinter dem fliegenden Gegner
+    if FLY_T[0] <= t <= FLY_T[1]:
+        for dt, a in ((1.2, 0.18), (0.6, 0.32)):
+            g = skeleton(ENEMY(t - dt), -1)
+            draw_char(cv, g, ENEMY_COL, 1.6 + 0.1 * dt, alpha=a)
 
-        draw_char(cv, enemy, ENEMY_COL, 1.5)
-        draw_char(cv, hero, HERO_COL, 1.0, hero=True)
-        parts.draw(cv)
+    # Smear: Geisterarme + krakelige Pinselstriche entlang des Schlagwegs
+    if t in SMEAR:
+        who, t0 = SMEAR[t]
+        trk, col, dep = (HERO, HERO_COL, 1.03) if who == "H" else (ENEMY, ENEMY_COL, 1.53)
+        for dt, a in ((0.66, 0.35), (0.33, 0.55)):
+            draw_char(cv, skeleton(trk(t - dt), trk.facing), col, dep + 0.01 * dt,
+                      alpha=a, only_arm=1)
+        start = skeleton(trk(t0), trk.facing)["arms"][1][2]
+        end = skeleton(trk(t + 0.6), trk.facing)["arms"][1][2]
+        for s in range(7):
+            o = (rng.uniform(-0.05, 0.05), rng.uniform(-0.12, 0.12))
+            scribble(cv, add(start, o), add(end, mul(o, 0.3)), rng, col, dep - 0.02,
+                     rng.uniform(0.012, 0.03))
 
-        # Luftzug über dem Kopf des Helden (Schlag geht ins Leere)
-        if any(ev[0] == "whoosh" for ev in dr["ev"]):
-            sh = enemy["arms"][1][0]
-            for r, a0 in ((0.52, 2.55), (0.6, 2.6), (0.45, 2.5)):
-                pts = arc_pts(sh, r, a0 - 0.55, a0 + 0.05, 14)
-                cv.stroke(pts, 0.003, 0.014, WHITE, 0.9, 0.85, caps=False)
+    draw_char(cv, enemy, ENEMY_COL, 1.5)
+    draw_char(cv, hero, HERO_COL, 1.0, hero=True)
+    parts.draw(cv)
 
-        # Impact wie in der Vorlage
-        if hit:
-            glow(cv, IMPACT_C, 0.62 - 0.06 * k, 0.3, 1.0 - 0.15 * k)
-            lv = 0.55 - 0.05 * k
-            taper_line(cv, add(IMPACT_C, (0, -lv)), add(IMPACT_C, (0, lv)), 0.012, RED, 0.2)
-            taper_line(cv, add(IMPACT_C, (-lv * 1.3, 0)), add(IMPACT_C, (lv * 1.3, 0)), 0.01, RED, 0.2)
-            for s in range(4):
-                a0 = rng.uniform(0, 2 * math.pi)
-                arc(cv, IMPACT_C, rng.uniform(0.22, 0.42) + 0.04 * k, a0, a0 + rng.uniform(1.2, 2.0),
-                    rng.uniform(0.012, 0.03), RED, 0.21, 0.75 - 0.12 * k)
-            for s in range(5):
-                ang = rng.uniform(0.3, 1.5)
-                r0 = rng.uniform(0.15, 0.25)
-                p0 = add(IMPACT_C, (math.cos(ang) * r0, math.sin(ang) * r0))
-                p1 = add(IMPACT_C, (math.cos(ang) * (r0 + 0.3), math.sin(ang) * (r0 + 0.3)))
-                taper_line(cv, p0, p1, 0.012, WHITE, 0.19)
-            cv.circle(IMPACT_C, 0.035, WHITE, 0.18)
+    # Luftzug über dem Kopf des Helden (Schlag geht ins Leere)
+    if WHOOSH[0] <= t <= WHOOSH[1]:
+        fade = 1 - (t - WHOOSH[0]) / (WHOOSH[1] - WHOOSH[0] + 1)
+        sh = enemy["arms"][1][0]
+        for r, a0 in ((0.52, 2.55), (0.6, 2.6), (0.45, 2.5)):
+            pts = arc_pts(sh, r, a0 - 0.55, a0 + 0.05, 14)
+            cv.stroke(pts, 0.003, 0.014, WHITE, 0.9, 0.85 * fade, caps=False)
 
-        # Kamera: folgt eng (mit leichter Verzögerung), Zoom-Punch, Shake
-        tx, tw = camera_target(hero, enemy)
-        if cam_x is None:
-            cam_x, cam_w = tx, tw
-        cam_x, cam_w = lerp(cam_x, tx, 0.35), lerp(cam_w, tw, 0.7 if tw > cam_w else 0.25)
-        cx, width, shake = cam_x, cam_w, 0.0
-        if hit:
-            width *= 0.8 + 0.04 * k
-            cx = lerp(cx, IMPACT_C[0], 0.3)
-            shake = 0.07 * (1 - k / 4)
-        for ev in dr["ev"]:
-            if ev[0] == "shake" and k < 2:
-                shake = ev[1] * (1 - k / 2)
-        cy = -0.12 + width * 9 / 32  # Boden knapp über dem unteren Bildrand
-        if hit:
-            cy = lerp(cy, IMPACT_C[1], 0.2)
-        cam.location = (cx + rng.uniform(-1, 1) * shake, -50, cy + rng.uniform(-1, 1) * shake)
-        cam.rotation_euler = (math.pi / 2, rng.uniform(-1, 1) * shake * 0.15, 0)
-        cam_data.ortho_scale = width
+    # Impact wie in der Vorlage
+    if hit:
+        k = hk
+        glow(cv, IMPACT_C, 0.62 - 0.06 * k, 0.3, 1.0 - 0.15 * k)
+        lv = 0.55 - 0.05 * k
+        taper_line(cv, add(IMPACT_C, (0, -lv)), add(IMPACT_C, (0, lv)), 0.012, RED, 0.2)
+        taper_line(cv, add(IMPACT_C, (-lv * 1.3, 0)), add(IMPACT_C, (lv * 1.3, 0)), 0.01, RED, 0.2)
+        for s in range(4):
+            a0 = rng.uniform(0, 2 * math.pi)
+            arc(cv, IMPACT_C, rng.uniform(0.22, 0.42) + 0.04 * k, a0, a0 + rng.uniform(1.2, 2.0),
+                rng.uniform(0.012, 0.03), RED, 0.21, 0.75 - 0.12 * k)
+        for s in range(5):
+            ang = rng.uniform(0.3, 1.5)
+            r0 = rng.uniform(0.15, 0.25)
+            p0 = add(IMPACT_C, (math.cos(ang) * r0, math.sin(ang) * r0))
+            p1 = add(IMPACT_C, (math.cos(ang) * (r0 + 0.3), math.sin(ang) * (r0 + 0.3)))
+            taper_line(cv, p0, p1, 0.012, WHITE, 0.19)
+        cv.circle(IMPACT_C, 0.035, WHITE, 0.18)
 
-        show(cv)
-        scene.render.filepath = os.path.join(FRAMES_DIR, "f_%04d.png" % f)
-        bpy.ops.render.render(write_still=True)
-        f += 1
-    prev = dr
-    print("Zeichnung %d/%d" % (di + 1, len(DRAWINGS)), flush=True)
+    # Kamera: folgt eng (mit leichter Verzögerung), Zoom-Punch, Shake
+    tx, tw = camera_target(hero, enemy)
+    if cam_x is None:
+        cam_x, cam_w = tx, tw
+    cam_x, cam_w = lerp(cam_x, tx, 0.2), lerp(cam_w, tw, 0.45 if tw > cam_w else 0.12)
+    cx, width, shake = cam_x, cam_w, 0.0
+    if hit:
+        width *= 0.8 + 0.04 * hk
+        cx = lerp(cx, IMPACT_C[0], 0.3)
+        shake = 0.07 * (1 - hk / 4)
+    for te in (t, t - 1):
+        for ev in EVENTS.get(te, []):
+            if ev[0] == "shake":
+                shake = ev[1] * (1 - (t - te) / 2)
+    cy = -0.12 + width * 9 / 32  # Boden knapp über dem unteren Bildrand
+    if hit:
+        cy = lerp(cy, IMPACT_C[1], 0.2)
+    cam.location = (cx + rng.uniform(-1, 1) * shake, -50, cy + rng.uniform(-1, 1) * shake)
+    cam.rotation_euler = (math.pi / 2, rng.uniform(-1, 1) * shake * 0.15, 0)
+    cam_data.ortho_scale = width
+
+    show(cv)
+    scene.render.filepath = os.path.join(FRAMES_DIR, "f_%04d.png" % f)
+    bpy.ops.render.render(write_still=True)
+    print("Bild %d/%d" % (f + 1, len(FRAMES)), flush=True)
 
 pattern = os.path.join(FRAMES_DIR, "f_%04d.png")
 subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-framerate", str(FPS), "-i", pattern,
