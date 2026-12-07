@@ -312,11 +312,11 @@ IMPACT_T = 27
 
 # Ausgabe-Timeline: (Animationszeit, Tag). Ruhe auf Zweien, Action auf Einsen.
 TIMELINE = []
-for t in range(0, 23, 2):
+for t in range(0, 17, 2):
     TIMELINE += [(t, "")] * 2
-TIMELINE += [(22, "")] * 2                       # kurz halten vor dem Losschlagen
-TIMELINE += [(24.5, "smear"), (26.0, "smear")]   # Ausfallschritt mit Smear
-TIMELINE += [(27, "hit%d" % i) for i in range(4)]  # Hit-Stop
+TIMELINE += [(19, "")] * 2 + [(22, "")] * 3      # Ausholen: 2 Zeichnungen, kurz halten
+TIMELINE += [(26.5, "smear")]                    # EIN Smear-Frame
+TIMELINE += [(27, "hit%d" % i) for i in range(3)]  # Treffer + Hit-Stop
 TIMELINE += [(t, "") for t in range(28, 49)]     # Flug auf Einsen
 for t in range(50, 64, 2):
     TIMELINE += [(t, "")] * 2
@@ -557,9 +557,9 @@ for f, (t, tag) in enumerate(TIMELINE):
     # Smear: Arm mehrfach entlang des Weges + dunkle Pinselstriche
     if tag == "smear":
         for k in range(1, 4):
-            ghost = skeleton(pose_at(HERO_KEYS, t - 0.5 * k, 1), 1)
+            ghost = skeleton(pose_at(HERO_KEYS, t - 0.9 * k, 1), 1)
             draw_char(cv, ghost, HERO_COL, 1.03 + 0.001 * k, alpha=0.8 - 0.2 * k, only_arm=1)
-        a = skeleton(pose_at(HERO_KEYS, t - 2.2, 1), 1)["arms"][1][2]
+        a = skeleton(pose_at(HERO_KEYS, t - 3.0, 1), 1)["arms"][1][2]
         b = hero["arms"][1][2]
         for k in range(7):
             o = (rng.uniform(-0.05, 0.05), rng.uniform(-0.14, 0.14))
