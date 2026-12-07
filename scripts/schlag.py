@@ -1,16 +1,19 @@
-"""Stickman-Schlag im flachen 2D-Look (Ausholen, Smear, Hit-Stop, Impact, Flug).
+"""Stickman-Konter im flachen 2D-Look: Gegner schlägt, Held taucht ab, Uppercut.
 
 Aufruf:  python3 scripts/schlag.py
 Ergebnis: renders/schlag.mp4 und renders/schlag.gif
 
-Alles wird pro Bild als flaches 2D-Mesh mit Vertexfarben neu aufgebaut und mit
-Cycles (nur Emission, orthografische Kamera) gerendert. So lassen sich die
-typischen Tricks von Hand-Animationen direkt steuern:
-  * gemischtes Timing (Ruhe "auf Zweien", Action "auf Einsen")
-  * Smear-Frames (mehrfach gezeichneter Arm im schnellsten Moment)
-  * Hit-Stop (Bild friert beim Treffer ein) + Kamera-Shake + Zoom-Punch
+Wie bei Hand-Animation besteht die Bewegung nur aus Zeichnungen (Hauptposen),
+die jeweils eine feste Anzahl Bilder stehen bleiben (meist "auf Zweien").
+Es gibt keine vom Computer weich gerechneten Zwischenbilder. Dazu:
+  * gebogene, spitz zulaufende Glieder statt gerader Stäbe
+  * Smear-Bild direkt vor dem Treffer (Pinselstriche + Geisterarme)
+  * Hit-Stop + Kamera-Shake + Zoom-Punch
   * Impact: weißer Glow, rotes Fadenkreuz, rote Wirbel, Kratzlinien
-  * Staub, Bewegungsschleier, Funken
+  * Gegner fliegt in hohem Bogen mit Salto, prallt ab, rutscht aus
+  * flache Staubwolken, Bewegungsschleier, Funken, Luftzug-Linien
+Alles wird pro Bild als flaches 2D-Mesh mit Vertexfarben aufgebaut und mit
+Cycles (nur Emission, orthografische Kamera) gerendert.
 """
 import math
 import os
@@ -33,11 +36,12 @@ SAMPLES = 16
 TORSO, NECK, SHOULDER = 0.42, 0.17, 0.36
 UPPER, FORE = 0.27, 0.27
 THIGH, SHIN = 0.40, 0.40
-HEAD_R, LIMB_R, BODY_R = 0.15, 0.058, 0.066
+HEAD_R, LIMB_R, LIMB_END_R, BODY_R = 0.15, 0.062, 0.048, 0.07
 
 HERO_COL = (0.13, 0.13, 0.13)
 ENEMY_COL = (0.45, 0.45, 0.45)
 HAIR_COL = (0.96, 0.96, 0.96)
+DUST_COL = (0.86, 0.86, 0.86)
 WHITE = (0.98, 0.98, 0.98)
 RED = (0.95, 0.15, 0.15)
 
@@ -78,12 +82,9 @@ def rot_cw(v, ang):
     return (v[0] * c + v[1] * s, -v[0] * s + v[1] * c)
 
 
-EASES = {
-    "lin": lambda u: u,
-    "io": lambda u: u * u * (3 - 2 * u),
-    "in": lambda u: u ** 3,
-    "out": lambda u: 1 - (1 - u) ** 3,
-}
+def bezier(a, c, b, n):
+    return [add(add(mul(a, (1 - t) ** 2), mul(c, 2 * t * (1 - t))), mul(b, t * t))
+            for t in (i / n for i in range(n + 1))]
 
 
 # --- Zeichenfläche: sammelt Polygone mit Farbe/Alpha und Tiefe -----------------
@@ -91,11 +92,9 @@ EASES = {
 class Canvas:
     def __init__(self):
         self.verts, self.faces, self.cols = [], [], []
-        self.palette = None  # optionaler Farbtausch (Impact-Frame)
 
-    def _col(self, c, a):
-        if self.palette:
-            c = self.palette(c)
+    @staticmethod
+    def _col(c, a):
         return (srgb_to_lin(c[0]), srgb_to_lin(c[1]), srgb_to_lin(c[2]), a)
 
     def poly(self, pts, col, depth, alpha=1.0):
@@ -116,7 +115,6 @@ class Canvas:
             self.cols += [ci, co, co]
 
     def band(self, inner, outer, c_in, a_in, c_out, a_out, depth):
-        """Ring/Streifen aus Vierecken zwischen zwei gleich langen Punktlisten."""
         n = len(inner)
         ci, co = self._col(c_in, a_in), self._col(c_out, a_out)
         for i in range(n):
@@ -130,8 +128,27 @@ class Canvas:
     def circle(self, c, r, col, depth, alpha=1.0, n=24):
         self.poly(circle_pts(c, r, n), col, depth, alpha)
 
-    def capsule(self, a, b, r, col, depth, alpha=1.0, r2=None):
-        self.poly(capsule_pts(a, b, r, r if r2 is None else r2), col, depth, alpha)
+    def stroke(self, pts, w0, w1, col, depth, alpha=1.0, caps=True):
+        """Pinselstrich entlang einer Punktliste, Breite von w0 nach w1."""
+        n = len(pts)
+        left, right = [], []
+        for i, p in enumerate(pts):
+            d = sub(pts[min(i + 1, n - 1)], pts[max(i - 1, 0)])
+            l = max(1e-6, length(d))
+            w = lerp(w0, w1, i / (n - 1))
+            nrm = (-d[1] / l * w, d[0] / l * w)
+            left.append(add(p, nrm))
+            right.append(sub(p, nrm))
+        c = self._col(col, alpha)
+        for i in range(n - 1):
+            base = len(self.verts)
+            for p in (left[i], left[i + 1], right[i + 1], right[i]):
+                self.verts.append((p[0], depth, p[1]))
+            self.faces.append([base, base + 1, base + 2, base + 3])
+            self.cols += [c] * 4
+        if caps:
+            self.circle(pts[0], w0, col, depth, alpha, 16)
+            self.circle(pts[-1], w1, col, depth, alpha, 16)
 
 
 def circle_pts(c, r, n=24, rx=None):
@@ -140,55 +157,43 @@ def circle_pts(c, r, n=24, rx=None):
              c[1] + r * math.sin(2 * math.pi * i / n)) for i in range(n)]
 
 
-def capsule_pts(a, b, ra, rb, n=8):
-    d = sub(b, a)
-    ang = math.atan2(d[1], d[0])
-    pts = []
-    for i in range(n + 1):  # Halbkreis um b
-        t = ang - math.pi / 2 + math.pi * i / n
-        pts.append((b[0] + rb * math.cos(t), b[1] + rb * math.sin(t)))
-    for i in range(n + 1):  # Halbkreis um a
-        t = ang + math.pi / 2 + math.pi * i / n
-        pts.append((a[0] + ra * math.cos(t), a[1] + ra * math.sin(t)))
-    return pts
-
-
 # --- Posen & Rig -------------------------------------------------------------
 
-def P(hip, torso, head, hand_l, hand_r, foot_l, foot_r, ease="io"):
-    """Pose: Hüfte (Welt), Rumpf-/Kopfwinkel, Hände relativ zur Schulter (Blickrichtung
-    = +x), Füße ('w', x, y) in Weltkoordinaten oder ('r', x, y) relativ zur Hüfte."""
+W, R = "w", "r"
+
+
+def P(hip, torso, head, hand_l, hand_r, foot_l, foot_r, arch=0.0):
+    """Pose: Hüfte (Welt), Rumpf-/Kopfwinkel (0 = aufrecht, + = nach vorn),
+    Hände relativ zur Schulter (x = Blickrichtung), Füße ('w', x, y) in
+    Weltkoordinaten oder ('r', x, y) relativ zur Hüfte. arch biegt den Rumpf."""
     return dict(hip=hip, torso=torso, head=head, hands=[hand_l, hand_r],
-                feet=[foot_l, foot_r], ease=ease)
+                feet=[foot_l, foot_r], arch=arch)
+
+
+def spun(hip, spin, head, hands, feet, arch=0.0):
+    """Pose aus einer aufrechten Grundhaltung, die als Ganzes gedreht wird."""
+    return P(hip, spin, head, rot_cw(hands[0], spin), rot_cw(hands[1], spin),
+             (R,) + rot_cw(feet[0], spin), (R,) + rot_cw(feet[1], spin), arch)
 
 
 def foot_rel(pose, i, facing):
     kind, x, y = pose["feet"][i]
-    if kind == "r":
+    if kind == R:
         return (x, y)
     return ((x - pose["hip"][0]) * facing, y - pose["hip"][1])
 
 
-def pose_at(keys, t, facing):
-    if t <= keys[0][0]:
-        return keys[0][1]
-    for (t0, k0), (t1, k1) in zip(keys, keys[1:]):
-        if t0 <= t <= t1:
-            u = EASES[k1["ease"]]((t - t0) / (t1 - t0))
-            feet = []
-            for i in range(2):
-                if k0["feet"][i][0] == "w" and k1["feet"][i][0] == "w":
-                    p = lerp2(k0["feet"][i][1:], k1["feet"][i][1:], u)
-                    feet.append(("w",) + p)
-                else:
-                    p = lerp2(foot_rel(k0, i, facing), foot_rel(k1, i, facing), u)
-                    feet.append(("r",) + p)
-            return dict(hip=lerp2(k0["hip"], k1["hip"], u),
-                        torso=lerp(k0["torso"], k1["torso"], u),
-                        head=lerp(k0["head"], k1["head"], u),
-                        hands=[lerp2(k0["hands"][i], k1["hands"][i], u) for i in range(2)],
-                        feet=feet, ease="lin")
-    return keys[-1][1]
+def blend(p0, p1, u, facing):
+    """Zwischenpose (nur für Smear-Geister und Bewegungsschleier)."""
+    feet = []
+    for i in range(2):
+        if p0["feet"][i][0] == W and p1["feet"][i][0] == W:
+            feet.append((W,) + lerp2(p0["feet"][i][1:], p1["feet"][i][1:], u))
+        else:
+            feet.append((R,) + lerp2(foot_rel(p0, i, facing), foot_rel(p1, i, facing), u))
+    return dict(hip=lerp2(p0["hip"], p1["hip"], u), torso=lerp(p0["torso"], p1["torso"], u),
+                head=lerp(p0["head"], p1["head"], u), arch=lerp(p0["arch"], p1["arch"], u),
+                hands=[lerp2(p0["hands"][i], p1["hands"][i], u) for i in range(2)], feet=feet)
 
 
 def ik(root, target, l1, l2, pref):
@@ -217,23 +222,25 @@ def skeleton(pose, facing):
     def w(v):  # Blickrichtungs-Raum -> Welt
         return (v[0] * facing, v[1])
 
-    neck = add(hip, w(mul((math.sin(a), math.cos(a)), TORSO)))
+    up = w((math.sin(a), math.cos(a)))
+    neck = add(hip, mul(up, TORSO))
     ha = a + pose["head"]
-    head = add(neck, w(mul((math.sin(ha), math.cos(ha)), NECK)))
+    head = add(neck, mul(w((math.sin(ha), math.cos(ha))), NECK))
+    shoulder = add(hip, mul(up, SHOULDER))
     elbow_pref = w(rot_cw((-0.4, -1.0), a))
     knee_pref = w(rot_cw((1.0, 0.1), a))
-    shoulder = add(hip, w(mul((math.sin(a), math.cos(a)), SHOULDER)))
     arms, legs = [], []
     for i in range(2):
-        tgt = add(shoulder, w(pose["hands"][i]))
-        el, hand = ik(shoulder, tgt, UPPER, FORE, elbow_pref)
+        el, hand = ik(shoulder, add(shoulder, w(pose["hands"][i])), UPPER, FORE, elbow_pref)
         arms.append((shoulder, el, hand))
         kind, fx, fy = pose["feet"][i]
-        ft = (fx, fy) if kind == "w" else add(hip, w((fx, fy)))
+        ft = (fx, fy) if kind == W else add(hip, w((fx, fy)))
         kn, foot = ik(hip, ft, THIGH, SHIN, knee_pref)
         legs.append((hip, kn, foot))
+    perp = w((math.cos(a), -math.sin(a)))  # zeigt nach vorn
+    spine_ctrl = add(mul(add(hip, neck), 0.5), mul(perp, pose["arch"]))
     return dict(hip=hip, neck=neck, head=head, head_ang=ha, arms=arms, legs=legs,
-                facing=facing)
+                spine=spine_ctrl, facing=facing)
 
 
 def head_frame(sk, v):
@@ -248,132 +255,133 @@ HAIR = [(0.15, 0.02), (0.21, 0.07), (0.14, 0.09), (0.19, 0.15), (0.10, 0.13), (0
         (0.0, 0.065), (0.08, 0.05)]
 
 
+def limb(cv, a, j, b, col, depth, alpha=1.0):
+    """Gebogenes, spitz zulaufendes Glied (weiche Kurve statt Knick)."""
+    mid = mul(add(a, b), 0.5)
+    ctrl = add(j, mul(sub(j, mid), 0.5))
+    cv.stroke(bezier(a, ctrl, b, 12), LIMB_R, LIMB_END_R, col, depth, alpha)
+
+
 def draw_char(cv, sk, col, depth, hero=False, alpha=1.0, only_arm=None):
     if only_arm is not None:
-        sh, el, ha = sk["arms"][only_arm]
-        cv.capsule(sh, el, LIMB_R, col, depth, alpha)
-        cv.capsule(el, ha, LIMB_R, col, depth, alpha)
+        limb(cv, *sk["arms"][only_arm], col, depth, alpha)
         return
-    far, near = depth + 0.02, depth - 0.02
-    for i, d in ((0, far), (1, near)):  # 0 = hinteres, 1 = vorderes Glied
-        hip, kn, ft = sk["legs"][i]
-        cv.capsule(hip, kn, LIMB_R, col, d, alpha)
-        cv.capsule(kn, ft, LIMB_R, col, d, alpha)
-        sh, el, ha = sk["arms"][i]
-        cv.capsule(sh, el, LIMB_R, col, d - 0.005, alpha)
-        cv.capsule(el, ha, LIMB_R, col, d - 0.005, alpha)
-    cv.capsule(sk["hip"], sk["neck"], BODY_R, col, depth, alpha)
+    for i, d in ((0, depth + 0.02), (1, depth - 0.02)):  # 0 = hinten, 1 = vorn
+        limb(cv, *sk["legs"][i], col, d, alpha)
+        limb(cv, *sk["arms"][i], col, d - 0.005, alpha)
+    cv.stroke(bezier(sk["hip"], sk["spine"], sk["neck"], 10), BODY_R, BODY_R * 0.95,
+              col, depth, alpha)
     cv.circle(sk["head"], HEAD_R, col, depth - 0.001, alpha, 32)
     if hero:
         cv.poly([head_frame(sk, (0, 0.07))] + [head_frame(sk, p) for p in HAIR],
                 HAIR_COL, depth - 0.002, alpha)
 
 
-# --- Choreografie ------------------------------------------------------------
+# --- Hauptposen --------------------------------------------------------------
 
-W, R = "w", "r"
-HERO_KEYS = [
-    (0,  P((-0.88, 0.68), 0.15, -0.05, (0.26, 0.08), (0.14, 0.02), (W, -0.55, 0), (W, -1.15, 0))),
-    (8,  P((-0.88, 0.65), 0.17, -0.05, (0.25, 0.05), (0.13, -0.01), (W, -0.55, 0), (W, -1.15, 0))),
-    (16, P((-0.88, 0.68), 0.15, -0.05, (0.26, 0.08), (0.14, 0.02), (W, -0.55, 0), (W, -1.15, 0))),
-    # Ausholen: tief, Gewicht nach hinten, Faust zurück
-    (22, P((-0.98, 0.62), -0.06, 0.10, (0.30, 0.10), (-0.18, -0.12), (W, -0.55, 0), (W, -1.15, 0))),
-    # Ausfallschritt (Smear-Phase)
-    (25, P((-0.68, 0.64), 0.25, 0.0, (0.18, -0.02), (0.25, 0.05), (W, -0.35, 0.13), (W, -1.08, 0), "in")),
-    # Kontakt
-    (27, P((-0.42, 0.61), 0.38, -0.05, (0.04, -0.10), (0.45, 0.29), (W, -0.12, 0), (W, -0.95, 0.02), "lin")),
-    (31, P((-0.38, 0.60), 0.42, -0.05, (0.02, -0.12), (0.47, 0.26), (W, -0.12, 0), (W, -0.95, 0.02), "out")),
-    (36, P((-0.45, 0.68), 0.22, 0.00, (0.25, 0.04), (0.25, 0.00), (W, -0.12, 0), (W, -0.80, 0.10))),
-    (40, P((-0.48, 0.71), 0.12, 0.00, (0.26, 0.05), (0.15, -0.08), (W, -0.20, 0), (W, -0.72, 0))),
-    (52, P((-0.46, 0.73), 0.04, 0.08, (-0.03, -0.52), (0.06, -0.52), (W, -0.22, 0), (W, -0.70, 0))),
-    (64, P((-0.46, 0.735), 0.04, 0.08, (-0.03, -0.52), (0.06, -0.52), (W, -0.22, 0), (W, -0.70, 0))),
+# Held (Blick nach rechts)
+H_GUARD = P((-0.78, 0.64), 0.20, -0.05, (0.28, 0.10), (0.16, 0.04), (W, -0.45, 0), (W, -1.08, 0), 0.03)
+H_GUARD2 = P((-0.78, 0.61), 0.23, -0.05, (0.27, 0.07), (0.15, 0.00), (W, -0.45, 0), (W, -1.08, 0), 0.04)
+H_DUCK = P((-0.70, 0.42), 0.75, -0.35, (0.15, -0.05), (-0.05, -0.25), (W, -0.35, 0), (W, -0.98, 0), 0.08)
+H_DUCK2 = P((-0.72, 0.40), 0.82, -0.40, (0.12, -0.02), (-0.14, -0.28), (W, -0.35, 0), (W, -0.98, 0), 0.10)
+H_UPPER = P((-0.38, 0.50), 0.30, -0.40, (-0.12, -0.18), (0.334, 0.156), (W, -0.10, 0), (W, -0.95, 0), -0.05)
+H_FOLLOW = P((-0.30, 0.68), 0.02, -0.45, (-0.12, -0.25), (0.10, 0.52), (W, -0.10, 0), (W, -0.72, 0.10), -0.08)
+H_FOLLOW2 = P((-0.32, 0.70), 0.00, -0.25, (-0.10, -0.30), (0.18, 0.40), (W, -0.10, 0), (W, -0.65, 0), -0.04)
+H_SETTLE = P((-0.35, 0.72), 0.05, 0.00, (-0.05, -0.48), (0.10, -0.45), (W, -0.10, 0), (W, -0.65, 0))
+H_COOL = P((-0.35, 0.73), 0.03, 0.08, (-0.04, -0.50), (0.08, -0.50), (W, -0.10, 0), (W, -0.65, 0))
+
+# Gegner (Blick nach links)
+E_GUARD = P((0.35, 0.64), 0.18, 0.00, (0.26, 0.06), (0.14, 0.00), (W, 0.05, 0), (W, 0.62, 0), 0.03)
+E_GUARD2 = P((0.35, 0.61), 0.21, 0.00, (0.25, 0.03), (0.13, -0.03), (W, 0.05, 0), (W, 0.62, 0), 0.04)
+E_WIND = P((0.42, 0.62), -0.08, 0.10, (0.25, 0.12), (-0.18, -0.08), (W, 0.05, 0), (W, 0.62, 0), -0.06)
+E_PUNCH = P((0.30, 0.60), 0.45, -0.10, (0.05, -0.10), (0.50, 0.22), (W, -0.10, 0), (W, 0.68, 0.03), 0.05)
+E_PUNCH2 = P((0.33, 0.60), 0.50, -0.05, (0.08, -0.15), (0.52, 0.15), (W, -0.10, 0), (W, 0.68, 0.03), 0.06)
+
+FLY_HANDS = [(0.35, 0.30), (-0.20, 0.35)]   # Arme rudern
+FLY_FEET = [(0.38, -0.68), (-0.30, -0.72)]  # Beine im Y gespreizt
+LIE_HANDS = [(-0.12, 0.50), (0.02, 0.46)]
+LIE_FEET = [(-0.10, -0.78), (-0.12, -0.50)]
+TURN = -2 * math.pi
+# Flugbahn: großer Abstand beim Abheben, langsam am Scheitel, schnell beim Fallen
+FLY = [((0.50, 1.00), -0.5), ((0.85, 1.55), -1.4), ((1.12, 1.90), -2.4), ((1.33, 2.05), -3.3),
+       ((1.52, 1.95), -4.2), ((1.72, 1.65), -5.1), ((1.95, 1.15), -6.0), ((2.20, 0.55), -6.9)]
+E_FLY = [spun(h, s, -0.6 if i else -0.9, FLY_HANDS, FLY_FEET, -0.06) for i, (h, s) in enumerate(FLY)]
+E_LAND = spun((2.45, 0.17), TURN - 1.57, 0.1, [(0.3, 0.4), (-0.3, 0.45)], [(0.3, -0.6), (-0.2, -0.75)])
+E_BOUNCE = spun((2.72, 0.42), TURN - 1.3, -0.3, [(0.30, 0.35), (-0.20, 0.40)], [(0.30, -0.70), (-0.25, -0.60)])
+E_LAND2 = spun((2.92, 0.17), TURN - 1.57, 0.0, LIE_HANDS, [(-0.10, -0.78), (-0.05, -0.76)])
+E_LIE = spun((3.05, 0.16), TURN - 1.57, 0.0, LIE_HANDS, LIE_FEET)
+
+
+def chin(pose):
+    return head_frame(skeleton(pose, -1), (0.06, -0.12))
+
+
+IMPACT_C = chin(E_PUNCH2)
+
+# --- Zeichnungen (Hauptposen) und wie lange jede steht ------------------------
+# tag: "smearE"/"smearH" = Smear-Bild, "hit" = Treffer mit Hit-Stop
+# ev:  Ereignisse beim ersten Bild der Zeichnung
+
+def D(hero, enemy, hold, tag="", ev=()):
+    return dict(hero=hero, enemy=enemy, hold=hold, tag=tag, ev=list(ev))
+
+
+DRAWINGS = [
+    D(H_GUARD, E_GUARD, 4),
+    D(H_GUARD2, E_GUARD2, 4),
+    D(H_GUARD, E_GUARD, 4),
+    D(H_GUARD2, E_WIND, 4),                                       # Gegner holt aus
+    D(blend(H_GUARD2, H_DUCK, 0.5, 1), blend(E_WIND, E_PUNCH, 0.6, -1), 1, "smearE"),
+    D(H_DUCK, E_PUNCH, 2, ev=[("whoosh",), ("dust", -0.1, 0.7, -1), ("dust", -0.6, 0.6, -1)]),
+    D(H_DUCK2, E_PUNCH2, 3),                                      # Gegner ins Leere
+    D(blend(H_DUCK2, H_UPPER, 0.6, 1), E_PUNCH2, 1, "smearH", ev=[("dust", -0.15, 0.9, 1)]),
+    D(H_UPPER, E_PUNCH2, 3, "hit"),                               # Treffer + Hit-Stop
+    D(H_FOLLOW, E_FLY[0], 2, ev=[("sparks",)]),
+    D(H_FOLLOW, E_FLY[1], 2),
+    D(H_FOLLOW, E_FLY[2], 2),
+    D(H_FOLLOW, E_FLY[3], 2),
+    D(H_FOLLOW2, E_FLY[4], 2),
+    D(H_FOLLOW2, E_FLY[5], 2),
+    D(H_FOLLOW2, E_FLY[6], 2),
+    D(H_SETTLE, E_FLY[7], 2),
+    D(H_SETTLE, E_LAND, 2, ev=[("dust", 2.4, 1.5, 1), ("shake", 0.06)]),
+    D(H_SETTLE, E_BOUNCE, 2),
+    D(H_COOL, E_LAND2, 2, ev=[("dust", 2.9, 1.0, 1), ("shake", 0.03)]),
+    D(H_COOL, E_LIE, 4, ev=[("dust", 3.1, 0.6, 1)]),
+    D(H_COOL, E_LIE, 20),
 ]
-
-ENEMY_KEYS = [
-    (0,  P((0.25, 0.70), 0.05, 0.0, (0.16, -0.28), (0.05, -0.32), (W, 0.05, 0), (W, 0.48, 0))),
-    (10, P((0.25, 0.68), 0.07, 0.05, (0.15, -0.30), (0.04, -0.34), (W, 0.05, 0), (W, 0.48, 0))),
-    (20, P((0.25, 0.70), 0.05, 0.0, (0.16, -0.28), (0.05, -0.32), (W, 0.05, 0), (W, 0.48, 0))),
-    (25, P((0.25, 0.69), 0.0, 0.10, (0.20, -0.10), (0.10, -0.15), (W, 0.05, 0), (W, 0.48, 0))),
-    (27, P((0.25, 0.69), 0.0, 0.10, (0.20, -0.10), (0.10, -0.15), (W, 0.05, 0), (W, 0.48, 0))),
-    # Kopf schnappt zurück, Körper hebt ab und rotiert nach hinten
-    (28, P((0.38, 0.74), -0.45, -0.70, (0.30, 0.15), (0.18, 0.28), (R, 0.30, -0.72), (R, -0.05, -0.75), "out")),
-    (30, P((0.68, 0.88), -0.85, -0.50, (0.35, 0.22), (0.12, 0.38), (R, 0.48, -0.60), (R, 0.26, -0.70), "lin")),
-    (34, P((1.28, 1.00), -1.30, -0.30, (0.42, 0.10), (0.30, 0.30), (R, 0.65, -0.30), (R, 0.60, -0.04), "lin")),
-    (38, P((1.80, 0.72), -1.60, -0.20, (0.38, 0.18), (0.26, 0.34), (R, 0.72, 0.05), (R, 0.68, 0.26), "in")),
-    # Aufprall, Abprall, Rutschen
-    (41, P((2.20, 0.17), -1.60, 0.10, (0.08, 0.40), (-0.18, 0.35), (R, 0.72, 0.22), (R, 0.64, 0.42), "in")),
-    (44, P((2.45, 0.30), -1.45, -0.20, (-0.35, 0.22), (-0.26, 0.35), (R, 0.68, 0.38), (R, 0.55, 0.60), "out")),
-    (48, P((2.66, 0.17), -1.60, 0.00, (-0.52, -0.06), (-0.48, -0.02), (R, 0.77, -0.08), (R, 0.73, -0.04), "in")),
-    (52, P((2.72, 0.16), -1.60, 0.00, (-0.52, -0.06), (-0.48, -0.02), (R, 0.77, -0.09), (R, 0.66, 0.10), "out")),
-    (64, P((2.72, 0.16), -1.60, 0.00, (-0.52, -0.06), (-0.48, -0.02), (R, 0.77, -0.09), (R, 0.66, 0.10))),
-]
-
-IMPACT_T = 27
-
-# Ausgabe-Timeline: (Animationszeit, Tag). Ruhe auf Zweien, Action auf Einsen.
-TIMELINE = []
-for t in range(0, 17, 2):
-    TIMELINE += [(t, "")] * 2
-TIMELINE += [(19, "")] * 2 + [(22, "")] * 3      # Ausholen: 2 Zeichnungen, kurz halten
-TIMELINE += [(26.5, "smear")]                    # EIN Smear-Frame
-TIMELINE += [(27, "hit%d" % i) for i in range(3)]  # Treffer + Hit-Stop
-TIMELINE += [(t, "") for t in range(28, 49)]     # Flug auf Einsen
-for t in range(50, 64, 2):
-    TIMELINE += [(t, "")] * 2
-TIMELINE += [(64, "")] * 10
-
-CAM_KEYS = [  # Animationszeit, Mitte x, Mitte y, Bildbreite
-    (0, -0.32, 0.92, 3.5), (22, -0.40, 0.88, 3.3), (27, -0.12, 0.95, 3.0),
-    (36, 0.70, 0.98, 4.3), (48, 1.05, 1.02, 4.7), (64, 1.05, 1.02, 4.7),
-]
-
-
-def camera_at(t):
-    for (t0, *a), (t1, *b) in zip(CAM_KEYS, CAM_KEYS[1:]):
-        if t0 <= t <= t1:
-            u = EASES["io"]((t - t0) / (t1 - t0))
-            return [lerp(x, y, u) for x, y in zip(a, b)]
-    return CAM_KEYS[-1][1:]
 
 
 # --- Hintergrund & Effekte ---------------------------------------------------
 
 BG_ROWS = [(-4, 0.66), (0.0, 0.69), (0.45, 0.70), (0.62, 0.64), (0.70, 0.60),
-           (0.80, 0.66), (1.0, 0.76), (1.5, 0.80), (6, 0.81)]
+           (0.80, 0.66), (1.0, 0.76), (1.5, 0.80), (8, 0.81)]
 
 
-def draw_background(cv, dark=False):
+def draw_background(cv):
     for (y0, c0), (y1, c1) in zip(BG_ROWS, BG_ROWS[1:]):
-        if dark:
-            a, b = (0.10, 0.03, 0.03), (0.10, 0.03, 0.03)
-        else:
-            a, b = (c0, c0, c0 + 0.005), (c1, c1, c1 + 0.005)
         base = len(cv.verts)
         cv.verts += [(-30, 20, y0), (30, 20, y0), (30, 20, y1), (-30, 20, y1)]
         cv.faces.append([base, base + 1, base + 2, base + 3])
-        la = (srgb_to_lin(a[0]), srgb_to_lin(a[1]), srgb_to_lin(a[2]), 1)
-        lb = (srgb_to_lin(b[0]), srgb_to_lin(b[1]), srgb_to_lin(b[2]), 1)
+        la, lb = cv._col((c0, c0, c0), 1), cv._col((c1, c1, c1), 1)
         cv.cols += [la, la, lb, lb]
 
 
-def draw_shadow(cv, sk, ground_h):
-    h = max(0.0, sk["hip"][1] - ground_h)
-    s = max(0.2, 1.0 - h * 0.8)
+def draw_shadow(cv, sk):
+    h = max(0.0, sk["hip"][1] - 0.7)
+    s = max(0.15, 1.0 - h * 0.6)
     xs = [p[0] for leg in sk["legs"] for p in leg] + [sk["neck"][0], sk["head"][0]]
     cx = (min(xs) + max(xs)) / 2
     w = max(0.3, (max(xs) - min(xs)) / 2 + 0.1) * s
     cv.poly(circle_pts((cx, -0.02), 0.06 * s, 32, rx=w), (0.25, 0.25, 0.25), 15, 0.35 * s)
     for leg in sk["legs"]:
-        ft = leg[2]
-        if ft[1] < 0.12:
-            cv.poly(circle_pts((ft[0], -0.01), 0.035, 20, rx=0.12), (0.2, 0.2, 0.2), 14, 0.4)
+        if leg[2][1] < 0.12:
+            cv.poly(circle_pts((leg[2][0], -0.01), 0.035, 20, rx=0.12), (0.2, 0.2, 0.2), 14, 0.4)
 
 
 def glow(cv, c, r, depth, strength=1.0):
     n = 40
-    inner = circle_pts(c, r * 0.18, n)
-    mid = circle_pts(c, r * 0.5, n)
-    outer = circle_pts(c, r, n)
+    inner, mid, outer = circle_pts(c, r * 0.18, n), circle_pts(c, r * 0.5, n), circle_pts(c, r, n)
     pink = (1.0, 0.82, 0.82)
     cv.fan(c, inner, WHITE, strength, WHITE, strength * 0.95, depth)
     cv.band(inner, mid, WHITE, strength * 0.95, pink, strength * 0.55, depth)
@@ -381,12 +389,16 @@ def glow(cv, c, r, depth, strength=1.0):
 
 
 def taper_line(cv, a, b, w, col, depth, alpha=1.0):
-    """Dünne Linie, die zu beiden Enden spitz zuläuft."""
     d = sub(b, a)
     l = max(1e-6, length(d))
     nrm = (-d[1] / l * w, d[0] / l * w)
     m = mul(add(a, b), 0.5)
     cv.poly([a, add(m, nrm), b, sub(m, nrm)], col, depth, alpha)
+
+
+def arc_pts(c, r, a0, a1, n=18):
+    return [(c[0] + r * math.cos(lerp(a0, a1, i / n)), c[1] + r * math.sin(lerp(a0, a1, i / n)))
+            for i in range(n + 1)]
 
 
 def arc(cv, c, r, a0, a1, w, col, depth, alpha=1.0, n=18):
@@ -401,47 +413,69 @@ def arc(cv, c, r, a0, a1, w, col, depth, alpha=1.0, n=18):
     cv.poly(outer + inner[::-1], col, depth, alpha)
 
 
+def scribble(cv, a, b, rng, col, depth, w=0.02, alpha=0.95):
+    """Krakeliger, spitz zulaufender Pinselstrich von a nach b."""
+    d = sub(b, a)
+    l = max(1e-6, length(d))
+    nrm = (-d[1] / l, d[0] / l)
+    pts = [add(lerp2(a, b, i / 8), mul(nrm, rng.uniform(-0.015, 0.015) * math.sin(math.pi * i / 8)))
+           for i in range(9)]
+    cv.stroke(pts, w * 0.15, w, col, depth, alpha, caps=False)
+
+
+def cloud(cv, c, r, rng, alpha, depth):
+    """Flache Staubwolke mit welligem Rand und flacher Unterseite."""
+    n = 28
+    bumps = [rng.uniform(0.75, 1.15) for _ in range(7)]
+    pts = []
+    for i in range(n):
+        a = 2 * math.pi * i / n
+        k = bumps[int(i / n * 7)] * 0.5 + bumps[(int(i / n * 7) + 1) % 7] * 0.5
+        p = (c[0] + math.cos(a) * r * 1.5 * k, c[1] + math.sin(a) * r * k)
+        pts.append((p[0], max(p[1], -0.02)))
+    cv.poly(pts, DUST_COL, depth, alpha)
+
+
 class Particles:
     def __init__(self):
         self.items = []
 
-    def dust(self, x, rng, n=9, power=1.0, direction=0.0):
-        for _ in range(n):
-            vx = rng.uniform(-1, 1) * 0.05 * power + direction * 0.04
-            self.items.append(dict(kind="dust", p=(x + rng.uniform(-0.15, 0.15), rng.uniform(0.02, 0.12)),
-                                   v=(vx, rng.uniform(0.005, 0.02) * power),
-                                   r=rng.uniform(0.07, 0.14) * power, age=0,
-                                   life=rng.randint(9, 15)))
+    def dust(self, x, rng, power=1.0, direction=0.0):
+        for _ in range(int(2 + 2 * power)):
+            self.items.append(dict(kind="dust", p=(x + rng.uniform(-0.12, 0.12), 0.06),
+                                   v=(rng.uniform(-0.04, 0.04) * power + direction * 0.05, 0.012),
+                                   r=rng.uniform(0.06, 0.1) * power, age=0,
+                                   life=rng.randint(6, 9), seed=rng.random()))
 
     def sparks(self, c, rng):
-        for i in range(16):
-            ang = rng.uniform(-0.9, 1.1)
-            sp = rng.uniform(0.06, 0.16)
+        for i in range(14):
+            ang = rng.uniform(-0.2, 1.6)
+            sp = rng.uniform(0.08, 0.18)
             self.items.append(dict(kind="spark" if i % 3 else "drop", p=c,
                                    v=(math.cos(ang) * sp, math.sin(ang) * sp),
-                                   r=rng.uniform(0.012, 0.025), age=0, life=rng.randint(8, 16)))
+                                   r=rng.uniform(0.012, 0.025), age=0, life=rng.randint(5, 9)))
 
     def step(self):
         for it in self.items:
             it["age"] += 1
-            p, v = it["p"], it["v"]
+            v = it["v"]
             if it["kind"] == "dust":
-                it["v"] = (v[0] * 0.85, v[1] * 0.9)
-                it["r"] *= 1.06
+                it["v"] = (v[0] * 0.75, v[1] * 0.8)
+                it["r"] *= 1.12
             else:
-                it["v"] = (v[0] * 0.95, v[1] - 0.012)
-            it["p"] = add(p, it["v"])
+                it["v"] = (v[0] * 0.92, v[1] - 0.025)
+            it["p"] = add(it["p"], it["v"])
         self.items = [it for it in self.items if it["age"] < it["life"] and it["p"][1] > -0.05]
 
     def draw(self, cv):
         for it in self.items:
             f = 1 - it["age"] / it["life"]
             if it["kind"] == "dust":
-                cv.circle(it["p"], it["r"], (0.90, 0.90, 0.90), 0.6, 0.85 * f, 18)
+                cloud(cv, it["p"], it["r"], random.Random(it["seed"]), 0.7 * f ** 0.6, 0.6)
             else:
                 tail = sub(it["p"], mul(it["v"], 1.6))
                 col = WHITE if it["kind"] == "spark" else (0.6, 0.05, 0.07)
-                cv.capsule(tail, it["p"], it["r"] * 0.5, col, 0.4, f, it["r"])
+                cv.stroke([tail, it["p"]], it["r"] * 0.3, it["r"], col, 0.4, f)
 
 
 # --- Blender-Szene -----------------------------------------------------------
@@ -480,7 +514,6 @@ cam_data = bpy.data.cameras.new("Kamera")
 cam_data.type = "ORTHO"
 cam_data.clip_end = 200
 cam = bpy.data.objects.new("Kamera", cam_data)
-cam.rotation_euler = (math.pi / 2, 0, 0)
 scene.collection.objects.link(cam)
 scene.camera = cam
 
@@ -499,114 +532,134 @@ def show(cv):
     bpy.data.meshes.remove(old)
 
 
+def bounds(sks):
+    pts = []
+    for sk in sks:
+        pts += [sk["head"], sk["hip"]] + [p for limb_ in sk["arms"] + sk["legs"] for p in limb_]
+    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+    return min(xs), max(xs), max(ys) + HEAD_R + 0.15
+
+
+def camera_target(hero, enemy):
+    """Kamera: beide im Bild, Boden immer am unteren Rand, eng am Geschehen."""
+    x0, x1, top = bounds([hero, enemy])
+    width = max(3.0, (x1 - x0) + 1.3, (top + 0.35) * 16 / 9)
+    return (x0 + x1) / 2, width
+
+
 # --- Bilder erzeugen ---------------------------------------------------------
-
-def first_frame_at(t):
-    return next(i for i, (tt, _) in enumerate(TIMELINE) if tt >= t)
-
-
-impact_sk = skeleton(pose_at(ENEMY_KEYS, IMPACT_T, -1), -1)
-IMPACT_C = add(impact_sk["head"], (-0.1, -0.03))
-F_IMPACT = first_frame_at(IMPACT_T)
-EVENTS = {
-    first_frame_at(23): ("dust", -1.12, 0.8, -1.0),
-    first_frame_at(26.5): ("dust", -0.12, 1.0, 1.0),
-    F_IMPACT + 4: ("sparks",),
-    first_frame_at(41): ("dust", 2.15, 1.4, 1.0),
-    first_frame_at(48): ("dust", 2.65, 0.8, 1.0),
-}
-SHAKE = {first_frame_at(41): 0.05, first_frame_at(41) + 1: 0.03}
 
 if os.path.isdir(FRAMES_DIR):
     shutil.rmtree(FRAMES_DIR)
 os.makedirs(FRAMES_DIR)
 
 parts = Particles()
+cam_x, cam_w = None, None
+prev = DRAWINGS[0]
+f = 0
+for di, dr in enumerate(DRAWINGS):
+    hero = skeleton(dr["hero"], 1)
+    enemy_pose = dr["enemy"]
+    for k in range(dr["hold"]):
+        rng = random.Random(1000 + f)
+        cv = Canvas()
+        hit = dr["tag"] == "hit"
+        if k == 0:
+            for ev in dr["ev"]:
+                if ev[0] == "dust":
+                    parts.dust(ev[1], rng, ev[2], ev[3])
+                elif ev[0] == "sparks":
+                    parts.sparks(IMPACT_C, rng)
+        if not hit and f % 2 == 0:
+            parts.step()
 
-for f, (t, tag) in enumerate(TIMELINE):
-    rng = random.Random(1000 + f)
-    cv = Canvas()
-    hitstop = tag.startswith("hit")
+        ep = enemy_pose
+        if hit:  # Gegner zittert beim Treffer
+            j = (rng.uniform(-1, 1) * 0.02, rng.uniform(-1, 1) * 0.012)
+            ep = dict(ep, hip=add(ep["hip"], j), feet=[(R,) + foot_rel(ep, i, -1) for i in range(2)])
+        enemy = skeleton(ep, -1)
 
-    hero = skeleton(pose_at(HERO_KEYS, t, 1), 1)
-    ep = pose_at(ENEMY_KEYS, t, -1)
-    if hitstop:  # Gegner zittert beim Treffer
-        j = (rng.uniform(-1, 1) * 0.02, rng.uniform(-1, 1) * 0.012)
-        ep = dict(ep, hip=add(ep["hip"], j), feet=[(R,) + foot_rel(ep, i, -1) for i in range(2)])
-    enemy = skeleton(ep, -1)
+        draw_background(cv)
+        draw_shadow(cv, hero)
+        draw_shadow(cv, enemy)
 
-    # Ereignisse & Partikel
-    ev = EVENTS.get(f)
-    if ev and ev[0] == "dust":
-        parts.dust(ev[1], rng, n=int(9 * ev[2]), power=ev[2], direction=ev[3])
-    elif ev and ev[0] == "sparks":
-        parts.sparks(IMPACT_C, rng)
-    if not hitstop:
-        parts.step()
+        # Bewegungsschleier hinter dem fliegenden Gegner
+        if dr["enemy"] in E_FLY or dr["enemy"] is E_LAND:
+            for u, a in ((0.35, 0.22), (0.7, 0.38)):
+                g = skeleton(blend(prev["enemy"], dr["enemy"], u, -1), -1)
+                draw_char(cv, g, ENEMY_COL, 1.6 + 0.1 * (1 - u), alpha=a)
 
-    draw_background(cv)
-    draw_shadow(cv, hero, 0.7)
-    draw_shadow(cv, enemy, 0.7)
+        # Smear: Geisterarme + krakelige Pinselstriche entlang des Schlagwegs
+        if dr["tag"] in ("smearE", "smearH"):
+            if dr["tag"] == "smearH":
+                p0, p1, nxt, fc, col, dep = prev["hero"], dr["hero"], H_UPPER, 1, HERO_COL, 1.03
+            else:
+                p0, p1, nxt, fc, col, dep = prev["enemy"], dr["enemy"], E_PUNCH, -1, ENEMY_COL, 1.53
+            for u, a in ((0.3, 0.35), (0.6, 0.55)):
+                g = skeleton(blend(p0, p1, u, fc), fc)
+                draw_char(cv, g, col, dep + 0.01 * u, alpha=a, only_arm=1)
+            start = skeleton(p0, fc)["arms"][1][2]
+            end = skeleton(blend(p1, nxt, 0.4, fc), fc)["arms"][1][2]
+            for s in range(7):
+                o = (rng.uniform(-0.05, 0.05), rng.uniform(-0.12, 0.12))
+                scribble(cv, add(start, o), add(end, mul(o, 0.3)), rng, col, dep - 0.02,
+                         rng.uniform(0.012, 0.03))
 
-    # Bewegungsschleier hinter dem fliegenden Gegner
-    if 28 <= t <= 40:
-        for k in (1, 2, 3):
-            g = skeleton(pose_at(ENEMY_KEYS, t - 0.6 * k, -1), -1)
-            draw_char(cv, g, ENEMY_COL, 1.6 + 0.05 * k, alpha=0.35 / k)
+        draw_char(cv, enemy, ENEMY_COL, 1.5)
+        draw_char(cv, hero, HERO_COL, 1.0, hero=True)
+        parts.draw(cv)
 
-    # Smear: Arm mehrfach entlang des Weges + dunkle Pinselstriche
-    if tag == "smear":
-        for k in range(1, 4):
-            ghost = skeleton(pose_at(HERO_KEYS, t - 0.9 * k, 1), 1)
-            draw_char(cv, ghost, HERO_COL, 1.03 + 0.001 * k, alpha=0.8 - 0.2 * k, only_arm=1)
-        a = skeleton(pose_at(HERO_KEYS, t - 3.0, 1), 1)["arms"][1][2]
-        b = hero["arms"][1][2]
-        for k in range(7):
-            o = (rng.uniform(-0.05, 0.05), rng.uniform(-0.14, 0.14))
-            taper_line(cv, add(a, o), add(b, mul(o, 0.3)), rng.uniform(0.008, 0.02),
-                       HERO_COL, 1.05, 0.9)
+        # Luftzug über dem Kopf des Helden (Schlag geht ins Leere)
+        if any(ev[0] == "whoosh" for ev in dr["ev"]):
+            sh = enemy["arms"][1][0]
+            for r, a0 in ((0.52, 2.55), (0.6, 2.6), (0.45, 2.5)):
+                pts = arc_pts(sh, r, a0 - 0.55, a0 + 0.05, 14)
+                cv.stroke(pts, 0.003, 0.014, WHITE, 0.9, 0.85, caps=False)
 
-    draw_char(cv, enemy, ENEMY_COL, 1.5)
-    draw_char(cv, hero, HERO_COL, 1.0, hero=True)
-    parts.draw(cv)
+        # Impact wie in der Vorlage
+        if hit:
+            glow(cv, IMPACT_C, 0.62 - 0.06 * k, 0.3, 1.0 - 0.15 * k)
+            lv = 0.55 - 0.05 * k
+            taper_line(cv, add(IMPACT_C, (0, -lv)), add(IMPACT_C, (0, lv)), 0.012, RED, 0.2)
+            taper_line(cv, add(IMPACT_C, (-lv * 1.3, 0)), add(IMPACT_C, (lv * 1.3, 0)), 0.01, RED, 0.2)
+            for s in range(4):
+                a0 = rng.uniform(0, 2 * math.pi)
+                arc(cv, IMPACT_C, rng.uniform(0.22, 0.42) + 0.04 * k, a0, a0 + rng.uniform(1.2, 2.0),
+                    rng.uniform(0.012, 0.03), RED, 0.21, 0.75 - 0.12 * k)
+            for s in range(5):
+                ang = rng.uniform(0.3, 1.5)
+                r0 = rng.uniform(0.15, 0.25)
+                p0 = add(IMPACT_C, (math.cos(ang) * r0, math.sin(ang) * r0))
+                p1 = add(IMPACT_C, (math.cos(ang) * (r0 + 0.3), math.sin(ang) * (r0 + 0.3)))
+                taper_line(cv, p0, p1, 0.012, WHITE, 0.19)
+            cv.circle(IMPACT_C, 0.035, WHITE, 0.18)
 
-    # Impact wie in der Vorlage: weißer Glow, rotes Fadenkreuz, rote Wirbel,
-    # weiße Kratzlinien am Treffpunkt
-    if hitstop:
-        i = int(tag[3:])
-        glow(cv, IMPACT_C, 0.62 - 0.06 * i, 0.3, 1.0 - 0.15 * i)
-        lv = 0.55 - 0.05 * i
-        taper_line(cv, add(IMPACT_C, (0, -lv)), add(IMPACT_C, (0, lv)), 0.012, RED, 0.2)
-        taper_line(cv, add(IMPACT_C, (-lv * 1.3, 0)), add(IMPACT_C, (lv * 1.3, 0)), 0.01, RED, 0.2)
-        for k in range(4):
-            a0 = rng.uniform(0, 2 * math.pi)
-            arc(cv, IMPACT_C, rng.uniform(0.22, 0.42) + 0.04 * i, a0, a0 + rng.uniform(1.2, 2.0),
-                rng.uniform(0.012, 0.03), RED, 0.21, 0.75 - 0.12 * i)
-        for k in range(5):
-            ang = rng.uniform(0.0, 1.2)
-            r0 = rng.uniform(0.15, 0.25)
-            p0 = add(IMPACT_C, (math.cos(ang) * r0, math.sin(ang) * r0))
-            p1 = add(IMPACT_C, (math.cos(ang) * (r0 + 0.3), math.sin(ang) * (r0 + 0.3)))
-            taper_line(cv, p0, p1, 0.012, WHITE, 0.19)
-        cv.circle(IMPACT_C, 0.035, WHITE, 0.18)
+        # Kamera: folgt eng (mit leichter Verzögerung), Zoom-Punch, Shake
+        tx, tw = camera_target(hero, enemy)
+        if cam_x is None:
+            cam_x, cam_w = tx, tw
+        cam_x, cam_w = lerp(cam_x, tx, 0.35), lerp(cam_w, tw, 0.7 if tw > cam_w else 0.25)
+        cx, width, shake = cam_x, cam_w, 0.0
+        if hit:
+            width *= 0.8 + 0.04 * k
+            cx = lerp(cx, IMPACT_C[0], 0.3)
+            shake = 0.07 * (1 - k / 4)
+        for ev in dr["ev"]:
+            if ev[0] == "shake" and k < 2:
+                shake = ev[1] * (1 - k / 2)
+        cy = -0.12 + width * 9 / 32  # Boden knapp über dem unteren Bildrand
+        if hit:
+            cy = lerp(cy, IMPACT_C[1], 0.2)
+        cam.location = (cx + rng.uniform(-1, 1) * shake, -50, cy + rng.uniform(-1, 1) * shake)
+        cam.rotation_euler = (math.pi / 2, rng.uniform(-1, 1) * shake * 0.15, 0)
+        cam_data.ortho_scale = width
 
-    # Kamera: Fahrt, Zoom-Punch und Shake
-    cx, cy, width = camera_at(t)
-    shake = 0.0
-    if hitstop:
-        i = int(tag[3:])
-        width *= 0.86 + 0.03 * i
-        cx, cy = lerp(cx, IMPACT_C[0], 0.25), lerp(cy, IMPACT_C[1], 0.2)
-        shake = 0.07 * (1 - i / 5)
-    shake = max(shake, SHAKE.get(f, 0.0))
-    cam.location = (cx + rng.uniform(-1, 1) * shake, -50, cy + rng.uniform(-1, 1) * shake)
-    cam.rotation_euler = (math.pi / 2, rng.uniform(-1, 1) * shake * 0.15, 0)
-    cam_data.ortho_scale = width
-
-    show(cv)
-    scene.render.filepath = os.path.join(FRAMES_DIR, "f_%04d.png" % f)
-    bpy.ops.render.render(write_still=True)
-    print("Bild %d/%d" % (f + 1, len(TIMELINE)), flush=True)
+        show(cv)
+        scene.render.filepath = os.path.join(FRAMES_DIR, "f_%04d.png" % f)
+        bpy.ops.render.render(write_still=True)
+        f += 1
+    prev = dr
+    print("Zeichnung %d/%d" % (di + 1, len(DRAWINGS)), flush=True)
 
 pattern = os.path.join(FRAMES_DIR, "f_%04d.png")
 subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-framerate", str(FPS), "-i", pattern,
